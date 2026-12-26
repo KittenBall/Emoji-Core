@@ -29,6 +29,7 @@ do
     -- 修复国服特供bug
     -- 当在公会频道发送含有“QQ”的字符串时，会自动额外发送一个“1”
     -- 后续国服修复后，这里需移除
+    local isCNClient = GetLocale() == "zhCN" or (GetCurrentRegion and GetCurrentRegion() == 5)
     local CHAT_MSG_BUGGED_TYPES = {
         ["CHAT_MSG_GUILD"] = true,
         ["CHAT_MSG_BN_WHISPER_INFORM"] = true
@@ -63,7 +64,7 @@ do
             qqBugMessages.Size = 0
         end
 
-        if (text == "1" or text:find("QQ")) and not text:find("_QQFixed$") and selfSend then
+        if (text == "1" or text:find("QQ", 1, true)) and not text:find("_QQFixed$") and selfSend then
             qqBugMessages.Time = GetTime()
             qqBugMessages.Size = qqBugMessages.Size + 1
             qqBugMessages[qqBugMessages.Size] = { ... }
@@ -73,7 +74,7 @@ do
     end
     
     local function replaceEmojiToIcon(chatFrame, event, text, ...)
-        if CHAT_MSG_BUGGED_TYPES[event] then
+        if isCNClient and CHAT_MSG_BUGGED_TYPES[event] then
             if fixQQAutoSendInChinese(chatFrame, event, text, ...) then
                 return true
             end
@@ -137,11 +138,29 @@ do
 
     addon:RegisterOptionChangedCallback(addon.Options.General.IMECandidatesEmojiIconSize, OnIMECandiatesEmojiIconSizeChanged)
 
+    local CANDIDATE_KEYS = { "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9" }
+    local lastCandidateTexts = {}
+    local lastCandidateSize
+
     -- 支持输入法显示
     local function replaceIMEEmojiToIcon(self)
+        local sizeChanged = lastCandidateSize ~= imeEmojiIconSize
+        lastCandidateSize = imeEmojiIconSize
+
         for i = 1, 9 do
-            local candidate = self["c" .. i].candidate
-            candidate:SetText(addon:ReplaceEmojiToIcon(candidate:GetText(), imeEmojiIconSize))
+            local candidate = self[CANDIDATE_KEYS[i]].candidate
+            local text = candidate:GetText()
+            if not text or text == "" then
+                lastCandidateTexts[i] = nil
+            elseif sizeChanged or text ~= lastCandidateTexts[i] then
+                local newText = addon:ReplaceEmojiToIcon(text, imeEmojiIconSize)
+                if newText ~= text then
+                    candidate:SetText(newText)
+                    lastCandidateTexts[i] = newText
+                else
+                    lastCandidateTexts[i] = text
+                end
+            end
         end
     end
 
@@ -170,6 +189,8 @@ do
     frame.timer = 0
     frame:Hide()
 
+    local processedBubbleText = setmetatable({}, { __mode = "k" })
+
     local function replaceChatBubbleEmojiToIcon(self, elpased)
         if GetTime() > self.taskEndTime then
             self:Hide()
@@ -184,7 +205,16 @@ do
                 local child = chatBubble:GetChildren()
                 if child and child.String then
                     local fontString = child.String
-                    fontString:SetText(addon:ReplaceEmojiToIcon(fontString:GetText(), chatBubbleEmojiIconSize))
+                    local text = fontString:GetText()
+                    if text and text ~= processedBubbleText[fontString] then
+                        local newText = addon:ReplaceEmojiToIcon(text, chatBubbleEmojiIconSize)
+                        if newText ~= text then
+                            fontString:SetText(newText)
+                            processedBubbleText[fontString] = newText
+                        else
+                            processedBubbleText[fontString] = text
+                        end
+                    end
                 end
             end
         end

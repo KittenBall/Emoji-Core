@@ -1,5 +1,13 @@
 local addonName, addon = ...
 
+local strbyte = string.byte
+local strfind = string.find
+local strsub = string.sub
+local tconcat = table.concat
+local bit_band = bit.band
+local bit_bor = bit.bor
+local bit_lshift = bit.lshift
+
 local Emojis = addon.Emojis
 -- 短代码开始/结束
 local emojiShortcodeStartCodePoint = Emojis.ShortcodeStartCodePoint
@@ -9,6 +17,14 @@ local stickerDelimiterCodePoint = Emojis.StickerDelimiterCodePoint
 local shortcodeStartDelimiter = addon.Emojis.ShortcodeStartDelimiter
 local shortcodeCompleteDelimiter = addon.Emojis.ShortcodeEndDelimiter
 local EmojisShortcodesToKey = Emojis.ShortcodesToKey
+
+-- UTF-8 lead bytes that can begin a code point matched by CodePointIsEmoji:
+-- 0xC2 (U+00A9, U+00AE), 0xE2 (U+200D..U+2FFF), 0xE3 (U+3030..U+3299),
+-- 0xEF (U+FE0F), 0xF0 (U+1F004..U+1FAF8), 0xF3 (U+E0062..U+E007F)
+local EMOJI_LEAD_BYTES_PATTERN = "[\194\226\227\239\240\243]"
+
+-- Mask for leading UTF-8 byte indexed by byte count (matches 2^(8-count)-1)
+local UTF8_FIRST_BYTE_MASK = { 0x7F, 0x3F, 0x1F, 0x0F, 0x07, 0x03 }
 
 -- 最近一次解析的字符串的codepoint序列
 local codePointArray = {}
@@ -29,26 +45,33 @@ local function GetStringCodePoints(text)
     local codePointLen = 0
     while index <= len do
         codePointLen = codePointLen + 1
-        local byte = string.byte(text, index)
-        local count = byte < 0x80 and 1 or byte < 0xE0 and 2 or byte < 0xF0 and 3 or byte < 0xF8 and 4 or byte < 0xFC and 5 or byte < 0xFE and 6 or error("invalid UTF-8 character sequence")
-        local startIndex = index
-        local endIndex = index + count -1
-        index = index + 1
+        local byte = strbyte(text, index)
+        if byte < 0x80 then
+            codePointArray[codePointLen] = byte
+            codePointStartIndexes[codePointLen] = index
+            codePointEndIndexes[codePointLen] = index
+            index = index + 1
+        else
+            local count = byte < 0xE0 and 2 or byte < 0xF0 and 3 or byte < 0xF8 and 4 or byte < 0xFC and 5 or byte < 0xFE and 6 or error("invalid UTF-8 character sequence")
+            local startIndex = index
+            local endIndex = index + count - 1
+            index = index + 1
 
-        local unicode = bit.band(byte, 2 ^ (8 - count) - 1)
+            local unicode = bit_band(byte, UTF8_FIRST_BYTE_MASK[count])
 
-        if count > 1 and endIndex <= len then
-            while index <= endIndex do
-                byte = string.byte(text, index)
-                unicode = bit.bor(bit.lshift(unicode, 6), bit.band(byte, 0x3F))
+            if endIndex <= len then
+                while index <= endIndex do
+                    byte = strbyte(text, index)
+                    unicode = bit_bor(bit_lshift(unicode, 6), bit_band(byte, 0x3F))
 
-                index = index + 1
+                    index = index + 1
+                end
             end
-        end
 
-        codePointArray[codePointLen] = unicode
-        codePointStartIndexes[codePointLen] = startIndex
-        codePointEndIndexes[codePointLen] = endIndex
+            codePointArray[codePointLen] = unicode
+            codePointStartIndexes[codePointLen] = startIndex
+            codePointEndIndexes[codePointLen] = endIndex
+        end
     end
 
     return codePointArray, codePointStartIndexes, codePointEndIndexes, codePointLen, len
@@ -82,71 +105,85 @@ do
     -- @return uncompletedShortcodeStartByteIndex: 未完成的短代码，byte起始位置（含emojiShortcodeStartCodePoint），可能为nil
     -- @return uncompletedShortcodeEndByteIndex: 未完成的短代码，byte结束位置，可能为nil
     function addon:ReplaceEmojiTo(text, type, iconSize)
+        if not text then return end
+        local len = #text
+        if len <= 0 then return text end
+
+        local hasEmojiLeadByte = strfind(text, EMOJI_LEAD_BYTES_PATTERN) ~= nil
+        local hasShortcodeStart = strfind(text, shortcodeStartDelimiter, 1, true) ~= nil
+        if not hasEmojiLeadByte and not hasShortcodeStart then
+            return text, 0
+        end
+
         local codePointArray, codePointStartIndexes, codePointEndIndexes, codePointLen, textLen = GetStringCodePoints(text)
         if not codePointArray then
             return text
         end
 
-        local rIndex = 1
-        while rIndex <= codePointLen do
-            local index = rIndex
-            rIndex = rIndex + 1
+        if hasEmojiLeadByte then
+            local rIndex = 1
+            while rIndex <= codePointLen do
+                local index = rIndex
+                rIndex = rIndex + 1
 
-            -- 重置状态
-            codePointEmojiStatusArray[index] = emojiInitFlag
-            local codePoint = codePointArray[index]
+                -- 重置状态
+                codePointEmojiStatusArray[index] = emojiInitFlag
+                local codePoint = codePointArray[index]
 
-            local isEmoji, before, after, combineFlag = self:CodePointIsEmoji(codePoint)
+                if codePoint >= 0x80 then
+                    local isEmoji, before, after, combineFlag = self:CodePointIsEmoji(codePoint)
 
-            if isEmoji then
-                codePointEmojiStatusArray[index] = emojiEndFlag
+                    if isEmoji then
+                        codePointEmojiStatusArray[index] = emojiEndFlag
 
-                if before and before > 0 then
-                    local start = index - before
-                    if start > 0 then
-                        -- 如果该码点之前的码点可能是emoji，做个标记
-                        for i = start, index - 1 do
-                            codePointEmojiStatusArray[i] = emojiMaybeFlag
-                        end
-                    end
-                end
-
-                if after and after > 0 then
-                    local last = index + after
-                    -- 如果该码点之后的码点可能是emoji，做个标记，同时跳过后续若干码点的检测
-                    if last <= codePointLen then
-                        for i = index, last do
-                            if i == last then
-                                codePointEmojiStatusArray[i] = emojiEndFlag
-                            else
-                                codePointEmojiStatusArray[i] = emojiMaybeFlag
+                        if before and before > 0 then
+                            local start = index - before
+                            if start > 0 then
+                                -- 如果该码点之前的码点可能是emoji，做个标记
+                                for i = start, index - 1 do
+                                    codePointEmojiStatusArray[i] = emojiMaybeFlag
+                                end
                             end
                         end
 
-                        rIndex = last + 1
-                    end
-                end
-            elseif combineFlag then
-                -- 按相同的combineFlag合并成一个emoji
-                -- 目前只有国旗系列会用到这个特性
-                codePointEmojiStatusArray[index] = combineFlag
+                        if after and after > 0 then
+                            local last = index + after
+                            -- 如果该码点之后的码点可能是emoji，做个标记，同时跳过后续若干码点的检测
+                            if last <= codePointLen then
+                                for i = index, last do
+                                    if i == last then
+                                        codePointEmojiStatusArray[i] = emojiEndFlag
+                                    else
+                                        codePointEmojiStatusArray[i] = emojiMaybeFlag
+                                    end
+                                end
 
-                if before and before > 0 then
-                    local start = index - before
-                    if start > 0 then
-                        local shouldCombine = true
-                        for i = start, index - 1 do
-                            if codePointEmojiStatusArray[i] ~= combineFlag then
-                                shouldCombine = false
-                                break
+                                rIndex = last + 1
                             end
                         end
+                    elseif combineFlag then
+                        -- 按相同的combineFlag合并成一个emoji
+                        -- 目前只有国旗系列会用到这个特性
+                        codePointEmojiStatusArray[index] = combineFlag
 
-                        if shouldCombine then
-                            for i = start, index - 1 do
-                                codePointEmojiStatusArray[i] = emojiMaybeFlag
+                        if before and before > 0 then
+                            local start = index - before
+                            if start > 0 then
+                                local shouldCombine = true
+                                for i = start, index - 1 do
+                                    if codePointEmojiStatusArray[i] ~= combineFlag then
+                                        shouldCombine = false
+                                        break
+                                    end
+                                end
+
+                                if shouldCombine then
+                                    for i = start, index - 1 do
+                                        codePointEmojiStatusArray[i] = emojiMaybeFlag
+                                    end
+                                    codePointEmojiStatusArray[index] = emojiEndFlag
+                                end
                             end
-                            codePointEmojiStatusArray[index] = emojiEndFlag
                         end
                     end
                 end
@@ -172,133 +209,137 @@ do
         local resultTextsLen = 0
 
         for index = 1, codePointLen do
-            local status = codePointEmojiStatusArray[index]
             local codePoint = codePointArray[index]
 
-            if codePoint == stickerDelimiterCodePoint then
-                stickerDelimiterIndex = index
-            end
+            if hasShortcodeStart then
+                if codePoint == stickerDelimiterCodePoint then
+                    stickerDelimiterIndex = index
+                end
 
-            if (codePoint == emojiShortcodeStartCodePoint or codePoint == emojiShortcodeCompleteCodePoint) then
-                -- 查短代码
-                local findShortcode = false
-                if codePoint == emojiShortcodeCompleteCodePoint and shortcodeStartIndex > 0 
-                    and index - shortcodeStartIndex > 1 then
-                    -- 中间可能有emoji短代码
-                    local shortCodeByteStartIndex = codePointStartIndexes[shortcodeStartIndex + 1]
-                    local shortCodeByteEndIndex = codePointEndIndexes[index - 1]
-                    local shortCode = text:sub(shortCodeByteStartIndex, shortCodeByteEndIndex)
+                if (codePoint == emojiShortcodeStartCodePoint or codePoint == emojiShortcodeCompleteCodePoint) then
+                    -- 查短代码
+                    local findShortcode = false
+                    if codePoint == emojiShortcodeCompleteCodePoint and shortcodeStartIndex > 0 
+                        and index - shortcodeStartIndex > 1 then
+                        -- 中间可能有emoji短代码
+                        local shortCodeByteStartIndex = codePointStartIndexes[shortcodeStartIndex + 1]
+                        local shortCodeByteEndIndex = codePointEndIndexes[index - 1]
+                        local shortCode = strsub(text, shortCodeByteStartIndex, shortCodeByteEndIndex)
 
-                    -- 获取可能的emoji表情包，提升查找效率
-                    local stickerShortcodePrefix
-                    if stickerDelimiterIndex > shortcodeStartIndex and stickerDelimiterIndex < index - 1 then
-                        stickerShortcodePrefix = text:sub(shortCodeByteStartIndex, codePointEndIndexes[stickerDelimiterIndex - 1])
-                    end
+                        -- 获取可能的emoji表情包，提升查找效率
+                        local stickerShortcodePrefix
+                        if stickerDelimiterIndex > shortcodeStartIndex and stickerDelimiterIndex < index - 1 then
+                            stickerShortcodePrefix = strsub(text, shortCodeByteStartIndex, codePointEndIndexes[stickerDelimiterIndex - 1])
+                        end
 
-                    -- 无论该短代码是否能转换为图标，都认为这一段已经结束了
-                    shortcodeStartIndex = 0
+                        -- 无论该短代码是否能转换为图标，都认为这一段已经结束了
+                        shortcodeStartIndex = 0
 
-                    local key, packId = addon:GetEmojiKeyByShortcode(shortCode, stickerShortcodePrefix)
-                    if key then
-                        findShortcode = true
-                        emojiCount = emojiCount + 1
+                        local key, packId = addon:GetEmojiKeyByShortcode(shortCode, stickerShortcodePrefix)
+                        if key then
+                            findShortcode = true
+                            emojiCount = emojiCount + 1
 
-                        if showIcon then
-                            local icon = self:GetEmojiIconByKey(key, packId)
-                            if icon then
-                                iconCount = iconCount + 1
+                            if showIcon then
+                                local icon = self:GetEmojiIconByKey(key, packId)
+                                if icon then
+                                    iconCount = iconCount + 1
 
-                                -- 显然，如果有其它文本，该字符串就不是纯emoji了
-                                if emojiEndIndex <= shortCodeByteStartIndex - 2 then
-                                    pureEmoji = false
-                                    -- 组合中间非emoji部分，这里-2是因为要去掉短代码开始符
+                                    -- 显然，如果有其它文本，该字符串就不是纯emoji了
+                                    if emojiEndIndex <= shortCodeByteStartIndex - 2 then
+                                        pureEmoji = false
+                                        -- 组合中间非emoji部分，这里-2是因为要去掉短代码开始符
+                                        resultTextsLen = resultTextsLen + 1
+                                        resultTexts[resultTextsLen] = strsub(text, emojiEndIndex, shortCodeByteStartIndex - 2)
+                                        resultTextFlags[resultTextsLen] = resultTextFlag
+                                    end
                                     resultTextsLen = resultTextsLen + 1
-                                    resultTexts[resultTextsLen] = text:sub(emojiEndIndex, shortCodeByteStartIndex - 2)
-                                    resultTextFlags[resultTextsLen] = resultTextFlag
-                                end
-                                resultTextsLen = resultTextsLen + 1
-                                resultTexts[resultTextsLen] = icon
-                                resultTextFlags[resultTextsLen] = resultEmojiFlag
+                                    resultTexts[resultTextsLen] = icon
+                                    resultTextFlags[resultTextsLen] = resultEmojiFlag
 
-                                emojiEndIndex = codePointEndIndexes[index] + 1
+                                    emojiEndIndex = codePointEndIndexes[index] + 1
+                                end
                             end
                         end
                     end
-                end
 
-                -- 因为英文语系下，开始和结束都是：，所以需要判断findShortcode，否则会一个冒号当两个用
-                if codePoint == emojiShortcodeStartCodePoint and not findShortcode then
-                    shortcodeStartIndex = index
+                    -- 因为英文语系下，开始和结束都是：，所以需要判断findShortcode，否则会一个冒号当两个用
+                    if codePoint == emojiShortcodeStartCodePoint and not findShortcode then
+                        shortcodeStartIndex = index
+                    end
                 end
             end
 
-            if status == emojiInitFlag then
-                startIndex = nil
-            elseif status == emojiMaybeFlag then
-                if not startIndex then
-                    startIndex = index
-                end
-            elseif status == emojiEndFlag then
-                -- codePointEmojiStatusArray内的flag是以下形式时：
-                -- 0, 0, 1, 1, 2; 此时认为，1, 1, 2 可能为emoji
-                -- 0, 2, 2, 1, 2；此时认为有3个emoji
-                local start = startIndex or index
-                startIndex = nil
+            if hasEmojiLeadByte then
+                local status = codePointEmojiStatusArray[index]
+                if status == emojiInitFlag then
+                    startIndex = nil
+                elseif status == emojiMaybeFlag then
+                    if not startIndex then
+                        startIndex = index
+                    end
+                elseif status == emojiEndFlag then
+                    -- codePointEmojiStatusArray内的flag是以下形式时：
+                    -- 0, 0, 1, 1, 2; 此时认为，1, 1, 2 可能为emoji
+                    -- 0, 2, 2, 1, 2；此时认为有3个emoji
+                    local start = startIndex or index
+                    startIndex = nil
 
-                local unicodeKey = table.concat(codePointArray, "_", start, index)
+                    local unicodeKey = tconcat(codePointArray, "_", start, index)
 
-                local replacement
-                local replacementIsIcon = true
-                if showIcon then
-                    replacement = self:GetEmojiIconByKey(unicodeKey)
-                end
-                if not replacement then
-                    replacement = self:GetEmojiShortcodeByKey(unicodeKey, "all")
-                    pureEmoji = false
-                    replacementIsIcon = false
-                end
-
-                if replacement then
-                    emojiCount = emojiCount + 1
-                    local emojiStartIndex = codePointStartIndexes[start]
-                    if emojiStartIndex > emojiEndIndex then
+                    local replacement
+                    local replacementIsIcon = true
+                    if showIcon then
+                        replacement = self:GetEmojiIconByKey(unicodeKey)
+                    end
+                    if not replacement then
+                        replacement = self:GetEmojiShortcodeByKey(unicodeKey, "all")
                         pureEmoji = false
-                        -- 组合中间非emoji部分
-                        resultTextsLen = resultTextsLen + 1
-                        resultTexts[resultTextsLen] = text:sub(emojiEndIndex, emojiStartIndex - 1)
-                        resultTextFlags[resultTextsLen] = resultTextFlag
+                        replacementIsIcon = false
                     end
-                    resultTextsLen = resultTextsLen + 1
-                    resultTexts[resultTextsLen] = replacement
-                    resultTextFlags[resultTextsLen] = replacementIsIcon and resultEmojiFlag or resultTextFlag
-                    emojiEndIndex = codePointEndIndexes[index] + 1
 
-                    if replacementIsIcon then
-                        iconCount = iconCount + 1
+                    if replacement then
+                        emojiCount = emojiCount + 1
+                        local emojiStartIndex = codePointStartIndexes[start]
+                        if emojiStartIndex > emojiEndIndex then
+                            pureEmoji = false
+                            -- 组合中间非emoji部分
+                            resultTextsLen = resultTextsLen + 1
+                            resultTexts[resultTextsLen] = strsub(text, emojiEndIndex, emojiStartIndex - 1)
+                            resultTextFlags[resultTextsLen] = resultTextFlag
+                        end
+                        resultTextsLen = resultTextsLen + 1
+                        resultTexts[resultTextsLen] = replacement
+                        resultTextFlags[resultTextsLen] = replacementIsIcon and resultEmojiFlag or resultTextFlag
+                        emojiEndIndex = codePointEndIndexes[index] + 1
+
+                        if replacementIsIcon then
+                            iconCount = iconCount + 1
+                        end
                     end
                 end
             end
         end
 
-        if emojiEndIndex <= textLen then
-            pureEmoji = false
+        local result
+        if resultTextsLen == 0 then
+            result = text
+        else
+            if emojiEndIndex <= textLen then
+                pureEmoji = false
 
-            resultTextsLen = resultTextsLen + 1
-            resultTexts[resultTextsLen] = text:sub(emojiEndIndex, textLen)
-            resultTextFlags[resultTextsLen] = resultTextFlag
-        end
-
-        local result = ""
-        local pureEmojiSize = pureEmoji and self:CalcPureEmojiIconSize(iconCount)
-        for i = 1, resultTextsLen do
-            local text = resultTexts[i]
-            local flag = resultTextFlags[i]
-            
-            if flag == resultEmojiFlag then
-                result = result .. (iconSize and self:CreateEmojiIconTextureMarkup(text, iconSize) or pureEmoji and self:CreateEmojiIconTextureMarkup(text, pureEmojiSize) or self:CreateEmojiIconTextureMarkup(text))
-            else
-                result = result .. text
+                resultTextsLen = resultTextsLen + 1
+                resultTexts[resultTextsLen] = strsub(text, emojiEndIndex, textLen)
+                resultTextFlags[resultTextsLen] = resultTextFlag
             end
+
+            local effectiveIconSize = iconSize or (pureEmoji and self:CalcPureEmojiIconSize(iconCount) or nil)
+            for i = 1, resultTextsLen do
+                if resultTextFlags[i] == resultEmojiFlag then
+                    resultTexts[i] = self:CreateEmojiIconTextureMarkup(resultTexts[i], effectiveIconSize)
+                end
+            end
+            result = tconcat(resultTexts, "", 1, resultTextsLen)
         end
 
         -- 未完成的短代码
@@ -309,7 +350,7 @@ do
             local startByteIndex = codePointStartIndexes[shortcodeStartIndex + 1]
             uncompletedShortcodeStartByteIndex = startByteIndex - 1
             uncompletedShortcodeEndByteIndex = textLen
-            uncompletedShortcode = text:sub(startByteIndex, uncompletedShortcodeEndByteIndex)
+            uncompletedShortcode = strsub(text, startByteIndex, uncompletedShortcodeEndByteIndex)
         end
 
         return result, emojiCount, uncompletedShortcode, uncompletedShortcodeStartByteIndex, uncompletedShortcodeEndByteIndex

@@ -1,11 +1,16 @@
 local addonName, addon = ...
 local L = LibStub("AceLocale-3.0"):GetLocale(addonName)
 
+local strfind = string.find
+
 local EmojiAutoCompleteMinLength = addon.Emojis.AutoCompleteMinLength
 local EmojiAutoCompleteMaxLength = addon.Emojis.AutoCompleteMaxLength
 
 local AUTOCOMPLETE_MAX_BUTTONS = 6
 local UNKNOWN_EMOJI = [[Interface\ICONS\INV_Misc_QuestionMark]]
+
+local SearchWorkerFrame = CreateFrame("Frame")
+SearchWorkerFrame:Hide()
 
 local AutoCompleteFrame = CreateFrame("Frame", nil, UIParent, "TooltipBackdropTemplate")
 AutoCompleteFrame:SetPoint("CENTER")
@@ -107,6 +112,13 @@ end
 -- 取消附着
 function AutoCompleteFrame:Detach()
     self:RestoreEditBoxArrowKeyMode()
+
+    if self.EditBox then
+        self.EditBox.ShortcodePendingComplete = nil
+        self.EditBox.ShortcodeStartByDelimiter = nil
+    end
+    SearchWorkerFrame.EditBox = nil
+    SearchWorkerFrame:Hide()
 
     self.EditBoxArrowKeyMode = nil
     self.EditBox = nil
@@ -256,7 +268,7 @@ function AutoCompleteFrame:InsertResultToEditBox(shortcode, removeLastCharIfSame
 end
 
 -- 添加结果
-function AutoCompleteFrame:AddResult(key, shortcode)
+function AutoCompleteFrame:AddResult(key, shortcode, deferUpdate)
     local results = self.Results
     if not results[key] then
         -- 这里将key对应的shortcode存下来
@@ -265,24 +277,33 @@ function AutoCompleteFrame:AddResult(key, shortcode)
         results[key] = shortcode and addon:WrapperShortcodeWithDelimiter(shortcode, "all") or true
         self.ResultCount = self.ResultCount + 1
         results[self.ResultCount] = key
-        
-        self:UpdateResults()
+
+        if not deferUpdate then
+            self:UpdateResults()
+        end
+        return true
     end
+    return false
 end
 
 -- 添加结果集
-function AutoCompleteFrame:AddResults(keys, count, shortcode)
+function AutoCompleteFrame:AddResults(keys, count, shortcode, deferUpdate)
     local results = self.Results
+    local added = false
     for i = 1, count do
         local key = keys[i]
         if not results[key] then
             results[key] = shortcode and addon:WrapperShortcodeWithDelimiter(shortcode, "all") or true
             self.ResultCount = self.ResultCount + 1
             results[self.ResultCount] = key
+            added = true
         end
     end
 
-    self:UpdateResults()
+    if added and not deferUpdate then
+        self:UpdateResults()
+    end
+    return added
 end
 
 -- 获取结果
@@ -371,8 +392,12 @@ function AutoCompleteFrame:UpdateResults()
 end
 
 local function startAutoComplete(editBox, startByShortcodeDelimiter, shortCode, shortcodeStartByteIndex, shortcodeEndByteIndex)
+    AutoCompleteFrame:Attach(editBox)
+    AutoCompleteFrame:Reset(startByShortcodeDelimiter)
+
     editBox.ShortcodePendingComplete = shortCode
-    editBox.ShortcodeRegex = shortCode:gsub("%p", function(char) return "%" .. char end):lower()
+    editBox.ShortcodeStartByDelimiter = startByShortcodeDelimiter
+    editBox.ShortcodeQuery = shortCode:lower()
     editBox.ShortcodeStartByteIndex = shortcodeStartByteIndex
     editBox.ShortcodeEndByteIndex = shortcodeEndByteIndex
     editBox.ShortcodeCompleteMatchNameFlag = false
@@ -380,18 +405,30 @@ local function startAutoComplete(editBox, startByShortcodeDelimiter, shortCode, 
     editBox.ShortcodeCompleteMatchKeywordFlag = false
     editBox.ShortcodeCompletePackIndex = 1
     editBox.ShortcodeCompleteMatchIndex = 0
-    AutoCompleteFrame:Reset(startByShortcodeDelimiter)
-    AutoCompleteFrame:Attach(editBox)
 
     local keys, count = addon:GetEmojiKeysByShortcode(shortCode)
     if keys then
         AutoCompleteFrame:AddResults(keys, count, shortCode)
     end
+
+    SearchWorkerFrame.EditBox = editBox
+    SearchWorkerFrame:Show()
 end
 
 local function stopAutoComplete(editBox)
+    if not editBox.ShortcodePendingComplete then
+        return
+    end
+
     editBox.ShortcodePendingComplete = nil
-    AutoCompleteFrame:Reset()
+    editBox.ShortcodeStartByDelimiter = nil
+    if SearchWorkerFrame.EditBox == editBox then
+        SearchWorkerFrame.EditBox = nil
+        SearchWorkerFrame:Hide()
+    end
+    if AutoCompleteFrame.EditBox == editBox then
+        AutoCompleteFrame:Reset()
+    end
 end
 
 -- 通过index获取表情包，无视类型
@@ -405,41 +442,65 @@ local function GetPackByIndex(index)
 end
 
 -- 分帧检查
-local function OnEditBoxUpdate(self)
-    local shortCode = self.ShortcodePendingComplete
-    local regex = self.ShortcodeRegex
-    if not shortCode or not regex then return end
+local function OnSearchWorkerUpdate(self)
+    if addon:IsAddOnChatRestrictionActive() then
+        self.EditBox = nil
+        self:Hide()
+        return
+    end
+
+    local editBox = self.EditBox
+    if not editBox or editBox ~= AutoCompleteFrame.EditBox then
+        self.EditBox = nil
+        self:Hide()
+        return
+    end
+
+    local shortCode = editBox.ShortcodePendingComplete
+    local query = editBox.ShortcodeQuery
+    if not shortCode or not query then
+        self.EditBox = nil
+        self:Hide()
+        return
+    end
 
     -- 先检查是否有名字匹配的
-    if not self.ShortcodeCompleteMatchNameFlag then
-        local pack = GetPackByIndex(self.ShortcodeCompletePackIndex)
+    if not editBox.ShortcodeCompleteMatchNameFlag then
+        local pack = GetPackByIndex(editBox.ShortcodeCompletePackIndex)
         if not pack then
-            self.ShortcodeCompleteMatchNameFlag = true
-            self.ShortcodeCompletePackIndex = 1
-            self.ShortcodeCompleteMatchIndex = 0
+            editBox.ShortcodeCompleteMatchNameFlag = true
+            editBox.ShortcodeCompletePackIndex = 1
+            editBox.ShortcodeCompleteMatchIndex = 0
 
             return
         end
 
-        local nameIndex = self.ShortcodeCompleteMatchIndex
+        local nameIndex = editBox.ShortcodeCompleteMatchIndex
         local shortcodeList = pack.ShortcodeList
         local shortcodeCount = shortcodeList.ShortcodeCount
         if nameIndex < shortcodeCount then
             local endIndex = min(shortcodeCount, nameIndex + 200)
-            self.ShortcodeCompleteMatchIndex = endIndex
+            editBox.ShortcodeCompleteMatchIndex = endIndex
 
             local shortcodesToKey = pack.ShortcodesToKey
+            local added = false
 
             for i = nameIndex + 1, endIndex do
                 local name = shortcodeList[i]
-                if name:match(regex) then
+                if strfind(name, query, 1, true) then
                     local key = shortcodesToKey[name]
-                    AutoCompleteFrame:AddResult(key, name)
+                    if AutoCompleteFrame:AddResult(key, name, true) then
+                        added = true
+                    end
                 end
             end
+
+            if added then
+                AutoCompleteFrame:UpdateResults()
+            end
         else
-            self.ShortcodeCompletePackIndex = self.ShortcodeCompletePackIndex + 1
-            self.ShortcodeCompleteMatchIndex = 0
+            editBox.ShortcodeCompletePackIndex = editBox.ShortcodeCompletePackIndex + 1
+            editBox.ShortcodeCompleteMatchIndex = 0
         end
 
         -- 需return，否则就乱了
@@ -447,11 +508,11 @@ local function OnEditBoxUpdate(self)
     end
 
     -- 再检查是否有关键字相同的
-    if not self.ShortcodeCompleteCompareKeywordFlag then
-        local pack = GetPackByIndex(self.ShortcodeCompletePackIndex)
+    if not editBox.ShortcodeCompleteCompareKeywordFlag then
+        local pack = GetPackByIndex(editBox.ShortcodeCompletePackIndex)
         if not pack then
-            self.ShortcodeCompleteCompareKeywordFlag = true
-            self.ShortcodeCompletePackIndex = 1
+            editBox.ShortcodeCompleteCompareKeywordFlag = true
+            editBox.ShortcodeCompletePackIndex = 1
             return
         end
 
@@ -460,46 +521,60 @@ local function OnEditBoxUpdate(self)
             AutoCompleteFrame:AddResults(keys, #keys)
         end
 
-        self.ShortcodeCompletePackIndex = self.ShortcodeCompletePackIndex + 1
+        editBox.ShortcodeCompletePackIndex = editBox.ShortcodeCompletePackIndex + 1
 
         return
     end
 
     -- 最后检查是否有关键字匹配的
-    if not self.ShortcodeCompleteMatchKeywordFlag then
-        local pack = GetPackByIndex(self.ShortcodeCompletePackIndex)
+    if not editBox.ShortcodeCompleteMatchKeywordFlag then
+        local pack = GetPackByIndex(editBox.ShortcodeCompletePackIndex)
         if not pack then
-            self.ShortcodeCompleteMatchKeywordFlag = true
-            self.ShortcodeCompletePackIndex = 1
-            self.ShortcodeCompleteMatchIndex = 0
+            editBox.ShortcodeCompleteMatchKeywordFlag = true
+            editBox.ShortcodeCompletePackIndex = 1
+            editBox.ShortcodeCompleteMatchIndex = 0
+            self.EditBox = nil
+            self:Hide()
             return
         end
 
-        local keywordIndex = self.ShortcodeCompleteMatchIndex
+        local keywordIndex = editBox.ShortcodeCompleteMatchIndex
         local keywordList = pack.KeywordList
         local keywordCount = keywordList.KeywordCount
         if keywordIndex < keywordCount then
-            local endIndex = min(keywordCount, keywordCount + 200)
-            self.ShortcodeCompleteMatchIndex = endIndex
+            local endIndex = min(keywordCount, keywordIndex + 200)
+            editBox.ShortcodeCompleteMatchIndex = endIndex
 
             local keywordIndexes = pack.KeywordIndexes
+            local added = false
 
             for i = keywordIndex + 1, endIndex do
                 local keyword = keywordList[i]
-                if keyword:match(regex) then
+                if strfind(keyword, query, 1, true) then
                     local keys = keywordIndexes[keyword]
-                    AutoCompleteFrame:AddResults(keys, #keys)
+                    if AutoCompleteFrame:AddResults(keys, #keys, nil, true) then
+                        added = true
+                    end
                 end
             end
+
+            if added then
+                AutoCompleteFrame:UpdateResults()
+            end
         else
-            self.ShortcodeCompletePackIndex = self.ShortcodeCompletePackIndex + 1
-            self.ShortcodeCompleteMatchIndex = 0
+            editBox.ShortcodeCompletePackIndex = editBox.ShortcodeCompletePackIndex + 1
+            editBox.ShortcodeCompleteMatchIndex = 0
         end
 
         -- 需return，否则就乱了
         return
     end
+
+    self.EditBox = nil
+    self:Hide()
 end
+
+SearchWorkerFrame:SetScript("OnUpdate", OnSearchWorkerUpdate)
 
 local function OnEditBoxTextChanged(self)
     local text = self:GetText()
@@ -508,7 +583,7 @@ local function OnEditBoxTextChanged(self)
     local newText, emojiCount, uncompletedShortcode, uncompletedShortcodeStartByteIndex, uncompletedShortcodeEndByteIndex = addon:ReplaceEmojiToName(text)
     local startByShortcodeDelimiter = true
     
-    if not uncompletedShortcode and (not emojiCount or emojiCount <= 0) and not newText:match("/") then
+    if not uncompletedShortcode and (not emojiCount or emojiCount <= 0) and not strfind(newText, "/", 1, true) then
         local textLen = strlenutf8(newText)
         if textLen >= EmojiAutoCompleteMinLength and textLen <= EmojiAutoCompleteMaxLength then
             uncompletedShortcode = newText
@@ -519,8 +594,13 @@ local function OnEditBoxTextChanged(self)
     end
 
     if uncompletedShortcode and AutoCompleteBox.parent ~= self and not AutoCompleteBox:IsShown() then
-        if uncompletedShortcode ~= self.shortCodePendingComplete then
+        if uncompletedShortcode ~= self.ShortcodePendingComplete
+            or startByShortcodeDelimiter ~= self.ShortcodeStartByDelimiter
+            or AutoCompleteFrame.EditBox ~= self then
             startAutoComplete(self, startByShortcodeDelimiter, uncompletedShortcode, uncompletedShortcodeStartByteIndex, uncompletedShortcodeEndByteIndex)
+        else
+            self.ShortcodeStartByteIndex = uncompletedShortcodeStartByteIndex
+            self.ShortcodeEndByteIndex = uncompletedShortcodeEndByteIndex
         end
     else
         stopAutoComplete(self)
@@ -578,6 +658,8 @@ local function wrapHookScript(owner, script, handler)
     end)
 end
 
+local restrictionEventRegistered = false
+
 -- 为editbox添加emoji自动补全功能
 function addon:EnableEmojiCompleterForEditBox(editBox)
     if editBox.emojiCompleterEnabled then
@@ -585,13 +667,17 @@ function addon:EnableEmojiCompleterForEditBox(editBox)
     end
 
     wrapHookScript(editBox, "OnTextChanged", OnEditBoxTextChanged)
-    wrapHookScript(editBox, "OnUpdate", OnEditBoxUpdate)
     wrapHookScript(editBox, "OnTabPressed", OnEditBoxTabPressed)
     wrapHookScript(editBox, "OnArrowPressed", OnEditBoxArrowPressed)
     wrapHookScript(editBox, "OnEditFocusLost", OnEditBoxFocusLost)
     wrapHookScript(editBox, "OnSpacePressed", OnEditBoxSpacePressed)
     wrapHookScript(editBox, "OnChar", OnEditBoxChar)
     HookEditBoxOnEscapePressed(editBox)
-    addon:RegisterAddonChatRestrictionUpdateEvent(function() AutoCompleteFrame:UpdateWhenAddOnChatRestrictionChanged() end)
+    if not restrictionEventRegistered then
+        restrictionEventRegistered = true
+        addon:RegisterAddonChatRestrictionUpdateEvent(function()
+            AutoCompleteFrame:UpdateWhenAddOnChatRestrictionChanged()
+        end)
+    end
     editBox.emojiCompleterEnabled = true
 end
